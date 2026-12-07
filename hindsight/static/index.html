@@ -184,6 +184,8 @@ async function select(path) {
       const cmd = `hindsight chaos --listen 9001 --upstream HOST:PORT ${c.flags}`;
       return `<div class="chaos"><div><code>${esc(cmd)}</code><small>${esc(c.why)}</small></div><button data-copy="${esc(cmd)}">Copy</button></div>`;
     }).join("") : ""}
+    ${(s.config || []).length ? `<h3>Spring config that shaped the verdict</h3>` + s.config.map((c) =>
+      `<div class="row"><code class="loc" style="flex:1;word-break:break-all">${esc(c.key)} = ${esc(c.value)}</code><span class="loc">${esc(c.file)}:${c.line}</span></div>`).join("") : ""}
     <h3>Chaos drill${s.priority_basis === "measured" ? " (priority uses this measured score)" : ""}</h3>
     ${s.drill ? `
       <div class="score"><b class="g-${s.drill.grade}">${esc(s.drill.grade)}</b><span>${s.drill.score}/100</span>

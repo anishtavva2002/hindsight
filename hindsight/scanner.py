@@ -10,6 +10,8 @@ import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from .springcfg import CONFIG_NAME, analyze, parse_config
+
 CODE_EXT = {".java", ".kt", ".py"}
 CONF_EXT = {".yml", ".yaml", ".properties", ".toml", ".cfg", ".conf"}
 SKIP_DIRS = {
@@ -26,6 +28,7 @@ JAVA_CALL = re.compile(
     re.I,
 )
 JAVA_FEIGN = re.compile(r"@FeignClient\b")
+FEIGN_OPTIONS = re.compile(r"Request\.Options")
 JAVA_URLCONN = re.compile(r"\.openConnection\s*\(")
 JAVA_TIMEOUT = re.compile(
     r"setConnectTimeout|setReadTimeout|connectTimeout|readTimeout|responseTimeout|"
@@ -77,10 +80,11 @@ class ServiceScan:
     has_breaker: bool = False
     has_fallback: bool = False
     findings: list = field(default_factory=list)
+    config: list = field(default_factory=list)  # Spring settings that affected the verdict
 
     @property
     def timeout_ok(self) -> bool:
-        return not any(f.kind == "missing-timeout" for f in self.findings)
+        return not any(f.kind in ("missing-timeout", "infinite-timeout") for f in self.findings)
 
 
 def _strip_comments(text: str) -> str:
@@ -108,12 +112,14 @@ def _line_of(text: str, pos: int) -> int:
     return text.count("\n", 0, pos) + 1
 
 
-def _java_sites(text: str) -> list[int]:
-    lines = set()
-    for rx in (JAVA_CALL, JAVA_FEIGN, JAVA_URLCONN):
+def _java_sites(text: str) -> list[tuple[int, bool]]:
+    """(line, is_feign_client) for each outbound-call site."""
+    sites: dict[int, bool] = {}
+    for rx, feign in ((JAVA_CALL, False), (JAVA_FEIGN, True), (JAVA_URLCONN, False)):
         for m in rx.finditer(text):
-            lines.add(_line_of(text, m.start()))
-    return sorted(lines)
+            ln = _line_of(text, m.start())
+            sites[ln] = sites.get(ln, True) and feign
+    return sorted(sites.items())
 
 
 def _py_timeout_ok(lib: str, args: str, text: str) -> bool:
@@ -159,6 +165,7 @@ def scan_service(repo: Path, service: str) -> ServiceScan:
     root = repo if service == "." else repo / service
     scan = ServiceScan(name=service)
     texts: list[tuple[str, str, str]] = []
+    spring_files: list[tuple[str, str]] = []  # raw (comments intact) Spring config
 
     for dirpath, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
@@ -175,7 +182,10 @@ def scan_service(repo: Path, service: str) -> ServiceScan:
                 text = p.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            texts.append((p.relative_to(repo).as_posix(), _strip_comments(text), ext))
+            rel = p.relative_to(repo).as_posix()
+            texts.append((rel, _strip_comments(text), ext))
+            if CONFIG_NAME.match(fn):
+                spring_files.append((rel, text))
 
     scan.files_scanned = len(texts)
     all_text = "\n".join(t for _, t, _ in texts)
@@ -183,21 +193,44 @@ def scan_service(repo: Path, service: str) -> ServiceScan:
     scan.has_breaker = bool(BREAKER.search(all_text))
     scan.has_fallback = bool(FALLBACK.search(all_text))
 
-    # Java timeouts are usually set once in a config bean/properties file, so
-    # treat them as service-wide to avoid flagging every caller.
-    java_timeout = any(
-        (JAVA_TIMEOUT.search(t) if ext in (".java", ".kt") else CONF_TIMEOUT.search(t))
-        for _, t, ext in texts
-        if ext in (".java", ".kt") or ext in CONF_EXT
+    spring = {"feign_timeout": False, "general_timeout": False}
+    for rel, raw in spring_files:
+        r = analyze(parse_config(raw, rel))
+        spring["feign_timeout"] |= r["feign_timeout"]
+        spring["general_timeout"] |= r["general_timeout"]
+        scan.has_retry |= r["retry"]
+        scan.has_breaker |= r["breaker"]
+        scan.config += [{"key": s.raw, "value": s.value, "file": rel, "line": s.line} for s in r["interesting"]]
+        for kind, sev, line, msg in r["findings"]:
+            scan.findings.append(Finding(service, kind, sev, rel, line, msg))
+    scan.config = scan.config[:40]
+
+    # Timeouts are usually set once (config bean or properties), so a setting
+    # counts service-wide. Feign has its own timeouts: only Feign-specific
+    # settings cover Feign clients, otherwise Feign's defaults (10s/60s) apply.
+    spring_rels = {rel for rel, _ in spring_files}
+    java_texts = [t for _, t, ext in texts if ext in (".java", ".kt")]
+    general_timeout = (
+        any(JAVA_TIMEOUT.search(t) for t in java_texts)
+        or any(CONF_TIMEOUT.search(t) for rel, t, ext in texts if ext in CONF_EXT and rel not in spring_rels)
+        or spring["general_timeout"]
     )
+    feign_timeout = spring["feign_timeout"] or any(FEIGN_OPTIONS.search(t) for t in java_texts)
 
     first_site: tuple[str, int] | None = None
     for rel, text, ext in texts:
         if ext in (".java", ".kt"):
-            for line in _java_sites(text):
+            for line, is_feign in _java_sites(text):
                 scan.outbound_calls += 1
                 first_site = first_site or (rel, line)
-                if not java_timeout:
+                if (feign_timeout if is_feign else general_timeout):
+                    continue
+                if is_feign:
+                    scan.findings.append(Finding(
+                        service, "default-timeout", "MEDIUM", rel, line,
+                        "Feign client relies on default timeouts (10s connect, 60s read); set explicit values",
+                    ))
+                else:
                     scan.findings.append(Finding(
                         service, "missing-timeout", "HIGH", rel, line,
                         "Outbound HTTP call with no connect/read timeout configured in this service",

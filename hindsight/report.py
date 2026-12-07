@@ -15,8 +15,8 @@ def gap_score(scan: ServiceScan) -> int:
     """0-100: how exposed a service's outbound calls are."""
     if not scan.outbound_calls:
         return 0
-    n_timeout = sum(1 for f in scan.findings if f.kind == "missing-timeout")
-    score = min(40, 10 * n_timeout)
+    weights = {"missing-timeout": 10, "infinite-timeout": 10, "default-timeout": 4, "long-timeout": 3}
+    score = min(40, sum(weights.get(f.kind, 0) for f in scan.findings))
     if not scan.has_retry:
         score += 20
     if not scan.has_breaker:
@@ -68,6 +68,7 @@ def build_report(repo, since_days: int = 365, now: float | None = None, config_p
         else:
             priority = 0.5 * hr + 0.5 * gs if sc.outbound_calls else 0.3 * hr
         rows.append({
+            "config": sc.config,
             "drill": drill,
             "drill_configured": s in cfg,
             "priority_basis": "measured" if drill else "static",

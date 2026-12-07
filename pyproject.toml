@@ -1,6 +1,6 @@
 [project]
 name = "hindsight"
-version = "0.1.0"
+version = "0.2.0"
 description = "Rank risky microservices by git history and resilience gaps, then chaos-drill and score them."
 readme = "README.md"
 license = { text = "MIT" }

@@ -42,6 +42,24 @@ hindsight drill-demo                  # naive vs resilient service, side by side
 | `drill-all <repo>` | Drills every service in `hindsight.json`, riskiest first. `--top`, `--only`, `--min-score`. |
 | `demo <dir>` / `drill-demo` | Sample repo and sample services for trying things out. |
 
+## Spring Boot awareness
+
+The scanner reads `application*.yml`, `.yaml` and `.properties` (including profile files like `application-prod.yml`) and uses the real values instead of guessing from code alone. Relaxed binding is handled (`read-timeout`, `readTimeout`, `READ_TIMEOUT`), and `${VAR:default}` resolves to its default.
+
+| Setting read | Used for |
+|---|---|
+| `spring.cloud.openfeign.client.config.*` / `feign.client.config.*` `connect-timeout`, `read-timeout` | Feign clients are covered only by Feign-specific settings. Without them, Feign's defaults (10s connect, 60s read) apply, reported as `default-timeout` (MEDIUM). |
+| `spring.http.client(s).*` timeouts, `spring.cloud.gateway.httpclient.*`, `resilience4j.timelimiter.*` | Covers RestTemplate, RestClient and WebClient callers. |
+| `resilience4j.retry.*`, `resilience4j.circuitbreaker.*`, `spring.cloud.openfeign.circuitbreaker.enabled` | Counts as retry / circuit breaker protection. |
+
+Findings raised from config, with `file:line`:
+
+- `infinite-timeout` (HIGH): a timeout of `0` or less.
+- `long-timeout` (MEDIUM): a timeout over 30s.
+- `retry-no-backoff` (LOW): 4+ retry attempts without exponential backoff.
+
+The settings that shaped the verdict are listed in the JSON report (`config`) and in the web UI. Not read: lists, flow-style YAML, `@ConfigurationProperties` defaults, and values from environment variables with no default.
+
 ## How a drill works
 
 The service under test must reach its dependency **through the proxy**. Point the service's dependency URL at `127.0.0.1:<listen>` (default 9001) and give Hindsight the real dependency as `--upstream`.
