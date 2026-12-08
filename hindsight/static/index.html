@@ -74,7 +74,7 @@ svg.spark{width:100%;height:64px;display:block}
 .score{display:flex;align-items:baseline;gap:12px;margin:4px 0 8px}
 .score b{font-size:34px;line-height:1}
 .v{font-size:11px;font-weight:700;min-width:62px}
-.v.PASS,.v.OK,.g-A,.g-B{color:var(--ok)} .v.PARTIAL,.g-C{color:var(--med)} .v.FAIL,.g-D,.g-F{color:var(--hi)}
+.v.PASS,.v.OK,.g-A,.g-B{color:var(--ok)} .v.PARTIAL,.v.UNSTABLE,.v.STALE,.g-C{color:var(--med)} .v.FAIL,.g-D,.g-F{color:var(--hi)}
 .empty{color:var(--mute);padding:30px;text-align:center}
 .err{color:var(--hi);padding:20px}
 .back{margin-bottom:10px}
@@ -110,7 +110,7 @@ function renderList() {
   $("list").innerHTML = REPORT.services.map((s, i) => `
     <button class="svc ${s.path === SELECTED ? "on" : ""}" data-path="${esc(s.path)}">
       <div class="top"><span>${i + 1}. ${esc(s.name)}</span><span>${s.priority}</span></div>
-      <div class="meta">${s.fix_commits} fixes · ${s.commits} commits · ${s.outbound_calls} calls${s.drill ? ` · drill <b class="g-${s.drill.grade}">${s.drill.grade} ${s.drill.score}</b>` : ""}</div>
+      <div class="meta">${s.fix_commits} fixes · ${s.commits} commits · ${s.outbound_calls} calls${s.drill ? ` · drill <b class="g-${s.drill.grade}">${s.drill.grade} ${s.drill.score}${(s.drill.stale || []).length ? "*" : ""}</b>` : ""}</div>
       <div class="bar" title="history ${s.history_risk} · gaps ${s.gap_score}">
         <i class="h" style="width:${s.history_risk / 2}%"></i><i class="g" style="width:${s.gap_score / 2}%"></i>
       </div>
@@ -189,7 +189,9 @@ async function select(path) {
     <h3>Chaos drill${s.priority_basis === "measured" ? " (priority uses this measured score)" : ""}</h3>
     ${s.drill ? `
       <div class="score"><b class="g-${s.drill.grade}">${esc(s.drill.grade)}</b><span>${s.drill.score}/100</span>
-        <span class="sub">${esc((s.drill.at || "").replace("T", " ").replace("+00:00", " UTC"))}</span></div>
+        <span class="sub">${esc((s.drill.at || "").replace("T", " ").replace("+00:00", " UTC"))} · ${s.drill.repeats || 1} run(s) per scenario</span></div>
+      ${(s.drill.stale || []).length ? `<div class="row"><span class="v STALE">STALE</span><div>${esc(s.drill.stale.join("; "))}. Re-run the drill.</div></div>` : ""}
+      ${(s.drill.warnings || []).map((w) => `<div class="row"><span class="v PARTIAL">NOTE</span><div>${esc(w)}</div></div>`).join("")}
       ${s.drill.scenarios.map((c) => `<div class="row"><span class="v ${esc(c.verdict)}">${esc(c.verdict)}</span>
         <div>${esc(c.scenario)}<div class="loc">${esc(c.note)}</div></div></div>`).join("")}`
       : `<div class="sub">${s.drill_configured ? "Not drilled yet." : "No drill configured. Add this service to hindsight.json."}</div>`}

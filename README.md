@@ -76,6 +76,12 @@ Scenarios (after a baseline that must be healthy):
 
 Score is the mean of the six scenarios (0-100), graded A to F. Drills abort if the baseline is unhealthy or the target never touched the proxy, so a misrouted setup can't produce a fake A.
 
+**Stable numbers:** `--repeats 3` runs each scenario three times and averages the points. If the runs disagree, the verdict is `UNSTABLE` instead of whichever run happened to come last. Use it in CI. Drills with fewer than 20 probes per scenario carry a noise warning.
+
+**Staleness:** each stored drill remembers the git commit it ran against. `scan` and the web UI mark it stale (`*`) when commits have touched that service since, or the drill is over 30 days old. Uncommitted changes are not tracked.
+
+**Safety:** drills inject faults and send bursts of traffic, so by default Hindsight refuses any target, upstream or proxy address that isn't loopback (`localhost`, `127.0.0.0/8`, `::1`). For a non-production test environment, pass `--allow-remote` or set `"allow_remote": true` for that service in `hindsight.json`. Never point a drill at production.
+
 ### Configure services: `hindsight.json`
 
 ```json
@@ -109,9 +115,10 @@ Keys are service paths as shown by `hindsight scan`. Results are stored in `.hin
 - The scanner is regex-based: it favours finding gaps over being exact, and covers Java/Kotlin and Python only.
 - The proxy speaks HTTP/1.x and picks one fault per connection.
 - The drill judges behaviour from HTTP responses only; it doesn't read your code.
-- 20 probes is noisy for the flaky scenario. Raise `requests` for stable CI numbers.
+- A single run of 20 probes is noisy for the flaky scenario. Use `--repeats 3` (or more `requests`) for CI.
 - Only one drill runs at a time (fixed proxy ports).
-- Drill results aren't marked stale after code changes. Re-run them.
+- Staleness only sees committed changes and ignores dependencies' code.
+- Not yet tried on large real-world repos; treat results as a strong hint, not a verdict.
 
 ## Security notes
 

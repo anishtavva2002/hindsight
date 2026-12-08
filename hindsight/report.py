@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .history import GitError, ServiceHistory, discover_services, mine
-from .runner import load_config_safe, load_drills, summarize
+from .runner import load_config_safe, load_drills, staleness, summarize
 from .scanner import ServiceScan, scan_service
 
 SEV_ORDER = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
@@ -63,6 +63,8 @@ def build_report(repo, since_days: int = 365, now: float | None = None, config_p
         hr = round(100 * raws[s] / top, 1)
         gs = gap_score(sc)
         drill = summarize(drills.get(s))
+        if drill:
+            drill["stale"] = staleness(repo, s, drills[s])
         if drill:  # a measured score beats the static estimate
             priority = 0.5 * hr + 0.5 * (100 - drill["score"])
         else:
@@ -115,11 +117,13 @@ def render_text(rep: dict, top: int = 10) -> str:
     rows = rep["services"][:top]
     for i, r in enumerate(rows, 1):
         d = r["drill"]
-        drill = f"{d['score']} {d['grade']}" if d else "-"
+        drill = f"{d['score']} {d['grade']}{'*' if d['stale'] else ''}" if d else "-"
         out.append(
             f"{i:>2}  {r['name']:<24.24} {r['priority']:>8.1f} {r['history_risk']:>8.1f} "
             f"{r['gap_score']:>5} {r['outbound_calls']:>5} {r['fix_commits']:>5} {drill:>7}"
         )
+    if any(r["drill"] and r["drill"]["stale"] for r in rows):
+        out.append("  * stale drill: the code or the clock has moved on; re-run it (reasons in --json)")
     findings = sorted((f for r in rows for f in r["findings"]), key=lambda f: SEV_ORDER[f["severity"]])
     if findings:
         out += ["", "Findings:"]
@@ -144,7 +148,7 @@ def render_markdown(rep: dict, top: int = 10) -> str:
     rows = rep["services"][:top]
     for i, r in enumerate(rows, 1):
         d = r["drill"]
-        drill = "{} ({})".format(d["score"], d["grade"]) if d else "-"
+        drill = "{} ({}{})".format(d["score"], d["grade"], ", stale" if d["stale"] else "") if d else "-"
         out.append(f"| {i} | {r['name']} | {r['priority']} | {r['history_risk']} | {r['gap_score']} | "
                    f"{r['outbound_calls']} | {r['fix_commits']} | {drill} |")
     for i, r in enumerate(rows, 1):

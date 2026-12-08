@@ -42,8 +42,9 @@ def cmd_drill_all(a) -> int:
     for key in order:
         print(f"\n=== {key} ===", flush=True)
         try:
-            res = drill_service(a.repo, key, cfg[key], log=lambda m: print(f"  {m}", file=sys.stderr, flush=True))
-        except (RuntimeError, OSError) as e:
+            res = drill_service(a.repo, key, cfg[key], log=lambda m: print(f"  {m}", file=sys.stderr, flush=True),
+                                allow_remote=a.allow_remote, repeats=a.repeats or None)
+        except (RuntimeError, OSError, ValueError) as e:  # ValueError covers UnsafeTarget
             print(f"error: {e}")
             failed = True
             continue
@@ -159,6 +160,8 @@ def main(argv=None) -> int:
     da.add_argument("--since", type=int, default=365)
     da.add_argument("--top", type=int, default=0, help="only the N riskiest configured services")
     da.add_argument("--only", nargs="+", metavar="SERVICE", help="only these services")
+    da.add_argument("--repeats", type=int, default=0, help="runs per scenario (default: config value or 1)")
+    da.add_argument("--allow-remote", action="store_true", help="allow non-loopback targets (never production!)")
     da.add_argument("--min-score", type=int, default=0, help="exit 1 if any score is below this (CI gate)")
     da.set_defaults(fn=cmd_drill_all)
 
@@ -174,6 +177,8 @@ def main(argv=None) -> int:
     r.add_argument("--data", help="request body")
     r.add_argument("--settle", type=float, default=3.0, help="pause between scenarios (s), lets breakers reset")
     r.add_argument("--seed", type=int, default=7)
+    r.add_argument("--repeats", type=int, default=1, help="runs per scenario; flags UNSTABLE when runs disagree (3 recommended for CI)")
+    r.add_argument("--allow-remote", action="store_true", help="allow non-loopback target/upstream (never production!)")
     r.add_argument("--json", action="store_true")
     r.add_argument("--min-score", type=int, default=0, help="exit 1 if score is below this (CI gate)")
     r.set_defaults(fn=lambda a: __import__("hindsight.drill", fromlist=["cmd_drill"]).cmd_drill(a))

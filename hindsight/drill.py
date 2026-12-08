@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import http.client
+import ipaddress
 import json
 import random
 import socket
@@ -16,6 +17,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from .chaos import ChaosProxy, FaultConfig
@@ -56,6 +58,38 @@ class ProxyThread:
             self._thread.join(5)
             if not self._thread.is_alive():
                 self._loop.close()
+
+
+class UnsafeTarget(ValueError):
+    pass
+
+
+def is_local_host(host: str) -> bool:
+    h = host.strip().strip("[]").lower()
+    if h == "localhost" or h.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def check_safe(target: str, upstream: str, listen_host: str = "127.0.0.1", allow_remote: bool = False) -> None:
+    """Drills inject faults and send probe bursts, so refuse anything but loopback by default."""
+    if allow_remote:
+        return
+    hosts = {
+        "target": urlparse(target).hostname or "",
+        "upstream": _hostport(upstream)[0],
+        "proxy listen address": listen_host,
+    }
+    bad = [f"{what} '{h}'" for what, h in hosts.items() if not is_local_host(h)]
+    if bad:
+        raise UnsafeTarget(
+            "refusing to drill non-local " + ", ".join(bad) + ". Drills inject faults and send bursts of "
+            "probe traffic, so never point them at production. If this is a safe test environment, pass "
+            '--allow-remote (or set "allow_remote": true for the service in hindsight.json).'
+        )
 
 
 def probe(url: str, method: str, data: bytes | None, timeout: float) -> dict:
@@ -157,32 +191,66 @@ def grade(score: float) -> str:
     return "A" if score >= 90 else "B" if score >= 75 else "C" if score >= 60 else "D" if score >= 40 else "F"
 
 
+def merge_metrics(runs: list[dict]) -> dict:
+    n = sum(r["requests"] for r in runs)
+    ok = sum(r["ok"] for r in runs)
+    hits = sum(r["dep_hits"] for r in runs)
+    return {
+        "requests": n, "ok_rate": ok / n if n else 0.0, "ok": ok,
+        "errors_5xx": sum(r["errors_5xx"] for r in runs), "timeouts": sum(r["timeouts"] for r in runs),
+        "conn_errors": sum(r["conn_errors"] for r in runs), "p95_secs": max(r["p95_secs"] for r in runs),
+        "dep_hits": hits, "hits_per_req": round(hits / n, 2) if n else 0.0,
+    }
+
+
 def run_drill(target, proxy: ProxyThread, requests=20, concurrency=4, timeout=4.0,
-              method="GET", data=None, settle=3.0, log=None) -> dict:
+              method="GET", data=None, settle=3.0, log=None, repeats=1) -> dict:
+    """Each scenario runs `repeats` times. Points are the mean; if runs disagree the
+    verdict is UNSTABLE, so one lucky or unlucky run can't hide a real weakness."""
     log = log or (lambda m: None)
+    repeats = max(1, int(repeats))
     rows = []
     for name, desc, faults in scenarios(timeout):
         proxy.set_faults(faults)
-        before = proxy.connections()
         ramp = 4 if name.startswith("outage") and requests >= 8 else 0
-        res = run_probes(target, requests, concurrency, timeout, method, data, ramp)
-        m = metrics(res, proxy.connections() - before)
+        runs = []
+        for i in range(repeats):
+            before = proxy.connections()
+            res = run_probes(target, requests, concurrency, timeout, method, data, ramp)
+            runs.append(metrics(res, proxy.connections() - before))
+            if i < repeats - 1:
+                time.sleep(settle)
+        m = merge_metrics(runs)
         if name == "baseline":
             if m["ok_rate"] < 0.9:
                 raise RuntimeError(f"baseline failed ({m['ok_rate']:.0%} success): target unhealthy or unreachable")
             if m["dep_hits"] == 0:
                 raise RuntimeError("target never called the dependency through the proxy; "
                                    f"point its dependency URL at 127.0.0.1:{proxy.port}")
-            rows.append({"scenario": name, "desc": desc, "points": None, "verdict": "OK", "note": "healthy", "metrics": m})
+            rows.append({"scenario": name, "desc": desc, "points": None, "verdict": "OK", "note": "healthy",
+                         "metrics": m, "runs": ["OK"] * repeats})
         else:
-            pts, verdict, note = evaluate(name, m)
-            rows.append({"scenario": name, "desc": desc, "points": pts, "verdict": verdict, "note": note, "metrics": m})
+            evals = [evaluate(name, r) for r in runs]
+            verdicts = [e[1] for e in evals]
+            worst = min(evals, key=lambda e: e[0])
+            if len(set(verdicts)) == 1:
+                verdict, note = verdicts[0], worst[2]
+            else:
+                verdict = "UNSTABLE"
+                note = f"{verdicts.count('PASS')}/{repeats} runs PASS; worst: {worst[2]}"
+            rows.append({"scenario": name, "desc": desc, "points": round(sum(e[0] for e in evals) / repeats, 2),
+                         "verdict": verdict, "note": note, "metrics": m, "runs": verdicts})
         log(f"{name}: {rows[-1]['verdict']}")
         proxy.set_faults(FaultConfig())
         time.sleep(settle)  # let breakers/backoffs reset between scenarios
     scored = [r["points"] for r in rows if r["points"] is not None]
     score = round(100 * sum(scored) / len(scored)) if scored else 0
-    return {"target": target, "score": score, "grade": grade(score), "scenarios": rows}
+    warnings = []
+    if requests * repeats < 20:
+        warnings.append(f"only {requests * repeats} probes per scenario: results are noisy "
+                        "(raise --requests or --repeats)")
+    return {"target": target, "score": score, "grade": grade(score), "repeats": repeats,
+            "warnings": warnings, "scenarios": rows}
 
 
 def render_text(rep: dict) -> str:
@@ -190,7 +258,8 @@ def render_text(rep: dict) -> str:
     for r in rep["scenarios"]:
         pts = "-" if r["points"] is None else f"{r['points']:.2f}"
         out.append(f"{r['scenario']:<17} {r['verdict']:<8} {pts:>4}  {r['note']}")
-    out += ["", f"Resilience score: {rep['score']}/100  (grade {rep['grade']})"]
+    out += ["", f"Resilience score: {rep['score']}/100  (grade {rep['grade']}, {rep.get('repeats', 1)} run(s) per scenario)"]
+    out += [f"! {w}" for w in rep.get("warnings", [])]
     return "\n".join(out)
 
 
@@ -199,12 +268,17 @@ def _print_err(msg: str) -> None:
 
 
 def cmd_drill(a) -> int:
+    try:
+        check_safe(a.target, a.upstream, a.listen_host, a.allow_remote)
+    except UnsafeTarget as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     uh, up = _hostport(a.upstream)
     px = ProxyThread(uh, up, a.listen_host, a.listen, seed=a.seed).start()
     print(f"proxy listening on {a.listen_host}:{px.port} -> {uh}:{up}", file=sys.stderr)
     try:
         rep = run_drill(a.target, px, a.requests, a.concurrency, a.timeout, a.method,
-                        a.data.encode() if a.data else None, a.settle, log=_print_err)
+                        a.data.encode() if a.data else None, a.settle, log=_print_err, repeats=a.repeats)
     except RuntimeError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

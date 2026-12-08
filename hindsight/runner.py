@@ -22,9 +22,14 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .drill import ProxyThread, _hostport, run_drill
+import re
+
+from .drill import ProxyThread, _hostport, check_safe, run_drill
+from .history import GitError, git
 
 _lock = threading.Lock()
+STALE_DAYS = 30
+_SHA = re.compile(r"^[0-9a-f]{7,40}$")
 
 
 class ConfigError(ValueError):
@@ -55,6 +60,10 @@ def load_config(repo, override=None) -> dict:
             _hostport(c["upstream"])
         except ValueError as e:
             raise ConfigError(f'{p}: service "{key}" upstream must be host:port') from e
+        if "allow_remote" in c and not isinstance(c["allow_remote"], bool):
+            raise ConfigError(f'{p}: service "{key}" allow_remote must be true or false')
+        if "repeats" in c and (not isinstance(c["repeats"], int) or isinstance(c["repeats"], bool) or c["repeats"] < 1):
+            raise ConfigError(f'{p}: service "{key}" repeats must be an integer >= 1')
     return services
 
 
@@ -87,8 +96,19 @@ def save_drill(repo, key: str, result: dict) -> None:
         os.replace(tmp, p)
 
 
-def drill_service(repo, key: str, cfg: dict, log=None) -> dict:
-    """Run the drill for one configured service and persist the result."""
+def _head(repo) -> str | None:
+    try:
+        return git(repo, "rev-parse", "HEAD").strip()
+    except GitError:
+        return None
+
+
+def drill_service(repo, key: str, cfg: dict, log=None, allow_remote: bool = False, repeats: int | None = None) -> dict:
+    """Run the drill for one configured service and persist the result.
+
+    Raises UnsafeTarget (a ValueError) for non-loopback hosts unless allowed."""
+    check_safe(cfg["target"], cfg["upstream"], cfg.get("listen_host", "127.0.0.1"),
+               allow_remote or cfg.get("allow_remote") is True)
     uh, up = _hostport(cfg["upstream"])
     px = ProxyThread(uh, up, cfg.get("listen_host", "127.0.0.1"), int(cfg.get("listen", 9001)),
                      seed=int(cfg.get("seed", 7))).start()
@@ -99,12 +119,38 @@ def drill_service(repo, key: str, cfg: dict, log=None) -> dict:
             requests=int(cfg.get("requests", 20)), concurrency=int(cfg.get("concurrency", 4)),
             timeout=float(cfg.get("timeout", 4.0)), method=cfg.get("method", "GET"),
             data=data.encode() if data else None, settle=float(cfg.get("settle", 3.0)), log=log,
+            repeats=repeats or int(cfg.get("repeats", 1)),
         )
     finally:
         px.stop()
     res["at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    res["commit"] = _head(repo)  # note: uncommitted changes are not captured
     save_drill(repo, key, res)
     return res
+
+
+def staleness(repo, key: str, d: dict) -> list[str]:
+    """Reasons a stored drill no longer reflects the code (empty list = fresh)."""
+    reasons = []
+    sha = d.get("commit")
+    if isinstance(sha, str) and sha:
+        if not _SHA.match(sha):  # drills.json lives in the repo: never pass it to git unchecked
+            reasons.append("drill record has an invalid commit id")
+        else:
+            spec = [] if key in ("", ".") else ["--", key]
+            try:
+                n = int(git(repo, "rev-list", "--count", f"{sha}..HEAD", *spec).strip())
+                if n:
+                    reasons.append(f"{n} commit{'s' if n != 1 else ''} touched this service since the drill")
+            except (GitError, ValueError):
+                reasons.append("drilled commit is no longer in history")
+    try:
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(d["at"])).days
+        if age > STALE_DAYS:
+            reasons.append(f"drill is {age} days old")
+    except (KeyError, ValueError, TypeError):
+        pass
+    return reasons
 
 
 def summarize(d: dict | None) -> dict | None:
@@ -112,6 +158,7 @@ def summarize(d: dict | None) -> dict | None:
         return None
     return {
         "at": d.get("at"), "score": d["score"], "grade": d["grade"], "target": d.get("target"),
+        "repeats": d.get("repeats", 1), "warnings": d.get("warnings", []),
         "scenarios": [
             {"scenario": s["scenario"], "verdict": s["verdict"], "points": s["points"], "note": s["note"]}
             for s in d["scenarios"]
