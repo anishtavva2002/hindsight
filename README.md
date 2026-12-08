@@ -80,7 +80,9 @@ Score is the mean of the six scenarios (0-100), graded A to F. Drills abort if t
 
 **Staleness:** each stored drill remembers the git commit it ran against. `scan` and the web UI mark it stale (`*`) when commits have touched that service since, or the drill is over 30 days old. Uncommitted changes are not tracked.
 
-**Safety:** drills inject faults and send bursts of traffic, so by default Hindsight refuses any target, upstream or proxy address that isn't loopback (`localhost`, `127.0.0.0/8`, `::1`). For a non-production test environment, pass `--allow-remote` or set `"allow_remote": true` for that service in `hindsight.json`. Never point a drill at production.
+**Actuator confirmation (Spring Boot + resilience4j):** give a drill the service's actuator URL (`--actuator http://localhost:8080/actuator`, or `"actuator"` in `hindsight.json`) and the outage scenarios read `/circuitbreakers` and `/circuitbreakerevents` before and after the probes. If the service itself says a breaker opened, the note reads `breaker inventory opened, 9 calls short-circuited` and the retry-storm penalty is not applied. If a breaker is registered but never opened, the note says so (resilience4j's default `minimum-number-of-calls` is 100, so a 20-probe drill may not trip it). Expose the endpoints with `management.endpoints.web.exposure.include=circuitbreakers,circuitbreakerevents`. If the endpoints aren't there, the drill warns and falls back to counting dependency calls.
+
+**Safety:** drills inject faults and send bursts of traffic, so by default Hindsight refuses any target, upstream or proxy address that isn't loopback (`localhost`, `127.0.0.0/8`, `::1`). The actuator URL is checked the same way. For a non-production test environment, pass `--allow-remote` or set `"allow_remote": true` for that service in `hindsight.json`. Never point a drill at production.
 
 ### Configure services: `hindsight.json`
 

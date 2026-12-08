@@ -1,3 +1,3 @@
 """Hindsight: git-history risk mining + resilience scanning + chaos proxy."""
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"

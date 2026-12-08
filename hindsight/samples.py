@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import urlopen
 
@@ -42,10 +43,20 @@ def start_dependency() -> ThreadingHTTPServer:
 
 def start_service(dep_port: int, mode: str, open_for: float = 2.0) -> ThreadingHTTPServer:
     """mode='naive': no timeout/retry/breaker/fallback.
-    mode='resilient': 0.5s timeout, 3 tries with backoff, circuit breaker, fallback."""
+    mode='resilient': 0.5s timeout, 3 tries with backoff, circuit breaker, fallback.
+    The resilient service also mimics resilience4j's Actuator endpoints
+    (/actuator/circuitbreakers and /actuator/circuitbreakerevents)."""
     url = f"http://127.0.0.1:{dep_port}/stock"
     state = {"fails": 0, "open_until": 0.0}
+    events: list = []
     lock = threading.Lock()
+
+    def event(kind: str, transition: str | None = None) -> None:
+        e = {"circuitBreakerName": "inventory", "type": kind,
+             "creationTime": datetime.now(timezone.utc).isoformat()}
+        if transition:
+            e["stateTransition"] = transition
+        events.append(e)
 
     def naive():
         return json.loads(urlopen(url).read())
@@ -53,6 +64,7 @@ def start_service(dep_port: int, mode: str, open_for: float = 2.0) -> ThreadingH
     def resilient():
         with lock:
             if time.monotonic() < state["open_until"]:
+                event("NOT_PERMITTED")
                 raise RuntimeError("circuit open")
         last = None
         for attempt in range(3):
@@ -69,12 +81,25 @@ def start_service(dep_port: int, mode: str, open_for: float = 2.0) -> ThreadingH
             if state["fails"] >= 3:
                 state["open_until"] = time.monotonic() + open_for
                 state["fails"] = 0
+                event("STATE_TRANSITION", "CLOSED_TO_OPEN")
         raise last
 
     call = naive if mode == "naive" else resilient
 
     class Svc(BaseHTTPRequestHandler):
+        def _actuator(self):
+            if mode == "resilient":
+                with lock:
+                    if self.path == "/actuator/circuitbreakers":
+                        st = "OPEN" if time.monotonic() < state["open_until"] else "CLOSED"
+                        return _reply(self, 200, {"circuitBreakers": {"inventory": {"state": st}}})
+                    if self.path == "/actuator/circuitbreakerevents":
+                        return _reply(self, 200, {"circuitBreakerEvents": list(events)})
+            _reply(self, 404, {"error": "not found"})
+
         def do_GET(self):
+            if self.path.startswith("/actuator/"):
+                return self._actuator()
             try:
                 _reply(self, 200, {"ok": True, "dep": call()})
             except Exception:

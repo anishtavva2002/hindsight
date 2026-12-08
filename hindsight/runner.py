@@ -24,6 +24,7 @@ from pathlib import Path
 
 import re
 
+from .actuator import ActuatorClient
 from .drill import ProxyThread, _hostport, check_safe, run_drill
 from .history import GitError, git
 
@@ -60,6 +61,8 @@ def load_config(repo, override=None) -> dict:
             _hostport(c["upstream"])
         except ValueError as e:
             raise ConfigError(f'{p}: service "{key}" upstream must be host:port') from e
+        if "actuator" in c and (not isinstance(c["actuator"], str) or not c["actuator"].startswith(("http://", "https://"))):
+            raise ConfigError(f'{p}: service "{key}" actuator must be an http(s) URL such as http://localhost:8080/actuator')
         if "allow_remote" in c and not isinstance(c["allow_remote"], bool):
             raise ConfigError(f'{p}: service "{key}" allow_remote must be true or false')
         if "repeats" in c and (not isinstance(c["repeats"], int) or isinstance(c["repeats"], bool) or c["repeats"] < 1):
@@ -108,7 +111,7 @@ def drill_service(repo, key: str, cfg: dict, log=None, allow_remote: bool = Fals
 
     Raises UnsafeTarget (a ValueError) for non-loopback hosts unless allowed."""
     check_safe(cfg["target"], cfg["upstream"], cfg.get("listen_host", "127.0.0.1"),
-               allow_remote or cfg.get("allow_remote") is True)
+               allow_remote or cfg.get("allow_remote") is True, cfg.get("actuator"))
     uh, up = _hostport(cfg["upstream"])
     px = ProxyThread(uh, up, cfg.get("listen_host", "127.0.0.1"), int(cfg.get("listen", 9001)),
                      seed=int(cfg.get("seed", 7))).start()
@@ -120,6 +123,7 @@ def drill_service(repo, key: str, cfg: dict, log=None, allow_remote: bool = Fals
             timeout=float(cfg.get("timeout", 4.0)), method=cfg.get("method", "GET"),
             data=data.encode() if data else None, settle=float(cfg.get("settle", 3.0)), log=log,
             repeats=repeats or int(cfg.get("repeats", 1)),
+            actuator=ActuatorClient(cfg["actuator"]) if cfg.get("actuator") else None,
         )
     finally:
         px.stop()

@@ -20,6 +20,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
+from .actuator import ActuatorClient
+from .actuator import diff as actuator_diff
 from .chaos import ChaosProxy, FaultConfig
 
 
@@ -74,7 +76,8 @@ def is_local_host(host: str) -> bool:
         return False
 
 
-def check_safe(target: str, upstream: str, listen_host: str = "127.0.0.1", allow_remote: bool = False) -> None:
+def check_safe(target: str, upstream: str, listen_host: str = "127.0.0.1", allow_remote: bool = False,
+               actuator: str | None = None) -> None:
     """Drills inject faults and send probe bursts, so refuse anything but loopback by default."""
     if allow_remote:
         return
@@ -83,6 +86,8 @@ def check_safe(target: str, upstream: str, listen_host: str = "127.0.0.1", allow
         "upstream": _hostport(upstream)[0],
         "proxy listen address": listen_host,
     }
+    if actuator:
+        hosts["actuator"] = urlparse(actuator).hostname or ""
     bad = [f"{what} '{h}'" for what, h in hosts.items() if not is_local_host(h)]
     if bad:
         raise UnsafeTarget(
@@ -149,8 +154,8 @@ def scenarios(timeout: float) -> list[tuple[str, str, FaultConfig]]:
     ]
 
 
-def evaluate(name: str, m: dict) -> tuple[float, str, str]:
-    """-> (points 0..1, verdict, note)"""
+def evaluate(name: str, m: dict, breaker: dict | None = None) -> tuple[float, str, str]:
+    """-> (points 0..1, verdict, note). `breaker` is an actuator diff, when available."""
     hung = m["timeouts"] > 0
     graceful = m["ok_rate"] >= 0.5
     note_hits = f"{m['hits_per_req']} dep calls/req"
@@ -172,9 +177,15 @@ def evaluate(name: str, m: dict) -> tuple[float, str, str]:
             return 0.0, "FAIL", f"{m['timeouts']}/{m['requests']} requests hung"
         pts, verdict, note = (1.0, "PASS", f"degraded OK ({note_hits})") if graceful else (
             0.5, "PARTIAL", f"fails fast, no fallback ({note_hits})")
+        extra = ""
+        if breaker and breaker["registered"]:
+            if breaker["opened"]:  # confirmed by the service itself, so no retry-storm penalty
+                return pts, verdict, (f"{note}; breaker {', '.join(breaker['opened'])} opened, "
+                                      f"{breaker['short_circuited']} calls short-circuited")
+            extra = "; breaker registered but never opened (resilience4j default minimum-number-of-calls is 100)"
         if m["hits_per_req"] > 2.5:
-            return max(0.0, pts - 0.25), "PARTIAL", f"retry storm, no circuit breaker ({note_hits})"
-        return pts, verdict, note
+            return max(0.0, pts - 0.25), "PARTIAL", f"retry storm, no circuit breaker ({note_hits}){extra}"
+        return pts, verdict, note + extra
 
     if name == "corrupt bodies":
         if hung:
@@ -204,20 +215,30 @@ def merge_metrics(runs: list[dict]) -> dict:
 
 
 def run_drill(target, proxy: ProxyThread, requests=20, concurrency=4, timeout=4.0,
-              method="GET", data=None, settle=3.0, log=None, repeats=1) -> dict:
+              method="GET", data=None, settle=3.0, log=None, repeats=1, actuator=None) -> dict:
     """Each scenario runs `repeats` times. Points are the mean; if runs disagree the
-    verdict is UNSTABLE, so one lucky or unlucky run can't hide a real weakness."""
+    verdict is UNSTABLE, so one lucky or unlucky run can't hide a real weakness.
+
+    `actuator` (an ActuatorClient) lets outage scenarios confirm from the service
+    itself that its circuit breaker opened."""
     log = log or (lambda m: None)
     repeats = max(1, int(repeats))
     rows = []
+    warnings: list[str] = []
     for name, desc, faults in scenarios(timeout):
         proxy.set_faults(faults)
         ramp = 4 if name.startswith("outage") and requests >= 8 else 0
-        runs = []
+        runs, diffs = [], []
         for i in range(repeats):
+            snap0 = actuator.snapshot() if actuator else None
             before = proxy.connections()
             res = run_probes(target, requests, concurrency, timeout, method, data, ramp)
             runs.append(metrics(res, proxy.connections() - before))
+            snap1 = actuator.snapshot() if actuator and snap0 else None
+            diffs.append(actuator_diff(snap0, snap1) if snap0 and snap1 else None)
+            if actuator and snap0 is None and name == "baseline" and i == 0:
+                warnings.append(f"actuator at {actuator.base} gave no circuit breaker data; "
+                                "breaker behaviour was inferred from call counts only")
             if i < repeats - 1:
                 time.sleep(settle)
         m = merge_metrics(runs)
@@ -230,7 +251,7 @@ def run_drill(target, proxy: ProxyThread, requests=20, concurrency=4, timeout=4.
             rows.append({"scenario": name, "desc": desc, "points": None, "verdict": "OK", "note": "healthy",
                          "metrics": m, "runs": ["OK"] * repeats})
         else:
-            evals = [evaluate(name, r) for r in runs]
+            evals = [evaluate(name, r, d) for r, d in zip(runs, diffs)]
             verdicts = [e[1] for e in evals]
             worst = min(evals, key=lambda e: e[0])
             if len(set(verdicts)) == 1:
@@ -239,13 +260,13 @@ def run_drill(target, proxy: ProxyThread, requests=20, concurrency=4, timeout=4.
                 verdict = "UNSTABLE"
                 note = f"{verdicts.count('PASS')}/{repeats} runs PASS; worst: {worst[2]}"
             rows.append({"scenario": name, "desc": desc, "points": round(sum(e[0] for e in evals) / repeats, 2),
-                         "verdict": verdict, "note": note, "metrics": m, "runs": verdicts})
+                         "verdict": verdict, "note": note, "metrics": m, "runs": verdicts,
+                         "actuator": next((d for d in reversed(diffs) if d), None)})
         log(f"{name}: {rows[-1]['verdict']}")
         proxy.set_faults(FaultConfig())
         time.sleep(settle)  # let breakers/backoffs reset between scenarios
     scored = [r["points"] for r in rows if r["points"] is not None]
     score = round(100 * sum(scored) / len(scored)) if scored else 0
-    warnings = []
     if requests * repeats < 20:
         warnings.append(f"only {requests * repeats} probes per scenario: results are noisy "
                         "(raise --requests or --repeats)")
@@ -269,7 +290,7 @@ def _print_err(msg: str) -> None:
 
 def cmd_drill(a) -> int:
     try:
-        check_safe(a.target, a.upstream, a.listen_host, a.allow_remote)
+        check_safe(a.target, a.upstream, a.listen_host, a.allow_remote, a.actuator)
     except UnsafeTarget as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
@@ -278,7 +299,8 @@ def cmd_drill(a) -> int:
     print(f"proxy listening on {a.listen_host}:{px.port} -> {uh}:{up}", file=sys.stderr)
     try:
         rep = run_drill(a.target, px, a.requests, a.concurrency, a.timeout, a.method,
-                        a.data.encode() if a.data else None, a.settle, log=_print_err, repeats=a.repeats)
+                        a.data.encode() if a.data else None, a.settle, log=_print_err, repeats=a.repeats,
+                        actuator=ActuatorClient(a.actuator) if a.actuator else None)
     except RuntimeError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
@@ -298,7 +320,9 @@ def cmd_drill_demo(a) -> int:
             svc = start_service(px.port, mode, open_for=2.0)
             url = f"http://127.0.0.1:{svc.server_address[1]}/"
             print(f"\n=== sample service: {mode} ===", flush=True)
-            rep = run_drill(url, px, requests=10, concurrency=10, timeout=3.0, settle=2.2, log=_print_err)
+            act = ActuatorClient(url + "actuator") if mode == "resilient" else None
+            rep = run_drill(url, px, requests=10, concurrency=10, timeout=3.0, settle=2.2, log=_print_err,
+                            actuator=act)
             print(render_text(rep), flush=True)
             svc.shutdown()
             svc.server_close()

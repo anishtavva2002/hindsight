@@ -179,6 +179,8 @@ def main(argv=None) -> int:
     r.add_argument("--seed", type=int, default=7)
     r.add_argument("--repeats", type=int, default=1, help="runs per scenario; flags UNSTABLE when runs disagree (3 recommended for CI)")
     r.add_argument("--allow-remote", action="store_true", help="allow non-loopback target/upstream (never production!)")
+    r.add_argument("--actuator", metavar="URL", help="Spring Boot actuator base URL (e.g. http://localhost:8080/actuator); "
+                   "confirms from the service itself that its circuit breaker opened")
     r.add_argument("--json", action="store_true")
     r.add_argument("--min-score", type=int, default=0, help="exit 1 if score is below this (CI gate)")
     r.set_defaults(fn=lambda a: __import__("hindsight.drill", fromlist=["cmd_drill"]).cmd_drill(a))
