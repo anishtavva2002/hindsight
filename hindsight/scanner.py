@@ -21,7 +21,9 @@ SKIP_DIRS = {
 MAX_BYTES = 1_000_000
 
 JAVA_CALL = re.compile(
-    r"\b(?:restTemplate|webClient|restClient|httpClient|okHttpClient)\s*\.\s*"
+    # also matches loadBalancedRestClient and webClientBuilder.build().get()
+    r"\b\w*(?:restTemplate|webClient|restClient|httpClient)(?:Builder)?"
+    r"(?:\s*\.\s*build\s*\(\s*\))?\s*\.\s*"
     r"(?:getForObject|getForEntity|postForObject|postForEntity|patchForObject|exchange|"
     r"execute|put|delete|retrieve|send|newCall|get|post)\s*\("
     r"|new\s+RestTemplate\s*\(\s*\)\s*\.\s*\w+\s*\(",
